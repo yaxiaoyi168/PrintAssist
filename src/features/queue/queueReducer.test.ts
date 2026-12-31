@@ -612,3 +612,255 @@ describe('queueReducer 排序与人工调整', () => {
     expect(state.items[0].createdAt).toBe(45);
   });
 });
+
+describe('queueReducer 队列打印模式', () => {
+  function stateWithItems(paths: string[]) {
+    return queueReducer(createEmptyQueueState(), { type: 'append_files', paths });
+  }
+
+  it('createEmptyQueueState 默认 printMode=batch、queueSets=1', () => {
+    const state = createEmptyQueueState();
+    expect(state.printMode).toBe('batch');
+    expect(state.queueSets).toBe(1);
+  });
+
+  it('set_print_mode 切换批量/队列，打印中忽略', () => {
+    let state = createEmptyQueueState();
+    state = queueReducer(state, { type: 'set_print_mode', mode: 'queue' });
+    expect(state.printMode).toBe('queue');
+    state = queueReducer(state, { type: 'set_print_mode', mode: 'batch' });
+    expect(state.printMode).toBe('batch');
+
+    state = queueReducer(state, { type: 'set_print_mode', mode: 'queue' });
+    state = queueReducer(state, { type: 'begin_print', ids: [] });
+    expect(state.isPrinting).toBe(true);
+    const locked = queueReducer(state, { type: 'set_print_mode', mode: 'batch' });
+    expect(locked).toBe(state);
+    expect(locked.printMode).toBe('queue');
+  });
+
+  it('set_queue_sets 规范化整数并 clamp 到 1..=999，打印中忽略', () => {
+    let state = createEmptyQueueState();
+    state = queueReducer(state, { type: 'set_queue_sets', sets: 3 });
+    expect(state.queueSets).toBe(3);
+    expect(queueReducer(state, { type: 'set_queue_sets', sets: 0 }).queueSets).toBe(1);
+    expect(queueReducer(state, { type: 'set_queue_sets', sets: -5 }).queueSets).toBe(1);
+    expect(queueReducer(state, { type: 'set_queue_sets', sets: 1000 }).queueSets).toBe(999);
+    expect(queueReducer(state, { type: 'set_queue_sets', sets: 2.6 }).queueSets).toBe(3);
+    expect(queueReducer(state, { type: 'set_queue_sets', sets: 2.4 }).queueSets).toBe(2);
+
+    const nanState = queueReducer(state, { type: 'set_queue_sets', sets: Number.NaN });
+    expect(nanState).toBe(state);
+    const infState = queueReducer(state, {
+      type: 'set_queue_sets',
+      sets: Number.POSITIVE_INFINITY,
+    });
+    expect(infState).toBe(state);
+
+    state = queueReducer(state, { type: 'begin_print', ids: [] });
+    const locked = queueReducer(state, { type: 'set_queue_sets', sets: 10 });
+    expect(locked).toBe(state);
+    expect(locked.queueSets).toBe(3);
+  });
+
+  it('clear_queue 保留 printMode 与 queueSets', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf']);
+    state = queueReducer(state, { type: 'set_print_mode', mode: 'queue' });
+    state = queueReducer(state, { type: 'set_queue_sets', sets: 7 });
+    const cleared = queueReducer(state, { type: 'clear_queue' });
+    expect(cleared.items).toHaveLength(0);
+    expect(cleared.printMode).toBe('queue');
+    expect(cleared.queueSets).toBe(7);
+  });
+
+  it('队列模式 finish_print：全部成功聚合为 succeeded，lastSummary 保留全部单元', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf', 'C:\\docs\\b.pdf']);
+    const [idA, idB] = state.items.map((item) => item.id);
+    const results = [
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'succeeded' as const, setIndex: 1 },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'succeeded' as const, setIndex: 1 },
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'succeeded' as const, setIndex: 2 },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'succeeded' as const, setIndex: 2 },
+    ];
+    state = queueReducer(state, {
+      type: 'begin_print',
+      ids: [idA, idB],
+    });
+    const summary = createPrintSummary(results, { printMode: 'queue', queueSets: 2 });
+    state = queueReducer(state, { type: 'finish_print', summary });
+
+    expect(state.isPrinting).toBe(false);
+    expect(state.lastSummary).toBe(summary);
+    expect(state.lastSummary?.results).toHaveLength(4);
+    expect(state.items.map((item) => item.status)).toEqual(['succeeded', 'succeeded']);
+    expect(state.items.every((item) => item.errorMessage === undefined)).toBe(true);
+  });
+
+  it('队列模式 finish_print：部分失败聚合为 failed，失败消息按套次升序拼接并用分号分隔', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf', 'C:\\docs\\b.pdf']);
+    const [idA, idB] = state.items.map((item) => item.id);
+    const results = [
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'succeeded' as const, setIndex: 1 },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'failed' as const, setIndex: 1, message: '未知错误' },
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed' as const, setIndex: 2, message: '打印机离线' },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'failed' as const, setIndex: 2, message: '驱动拒绝' },
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed' as const, setIndex: 4, message: '' },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'succeeded' as const, setIndex: 4 },
+    ];
+    // 故意乱序给出，验证聚合时按套次升序。
+    const shuffled = [results[5], results[3], results[0], results[4], results[1], results[2]];
+    state = queueReducer(state, {
+      type: 'finish_print',
+      summary: createPrintSummary(shuffled, { printMode: 'queue', queueSets: 4 }),
+    });
+
+    expect(state.isPrinting).toBe(false);
+    expect(state.lastSummary?.results).toHaveLength(6);
+    expect(state.items[0].status).toBe('failed');
+    expect(state.items[0].errorMessage).toBe('第 2 套：打印机离线；第 4 套：未知错误');
+    expect(state.items[1].status).toBe('failed');
+    expect(state.items[1].errorMessage).toBe('第 1 套：未知错误；第 2 套：驱动拒绝');
+  });
+
+  it('队列模式 finish_print：全部跳过为 skipped，其余混合为 succeeded', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf', 'C:\\docs\\b.pdf']);
+    const [idA, idB] = state.items.map((item) => item.id);
+    state = queueReducer(state, {
+      type: 'finish_print',
+      summary: createPrintSummary(
+        [
+          { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'skipped' as const, setIndex: 1 },
+          { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'skipped' as const, setIndex: 2 },
+          { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'skipped' as const, setIndex: 1 },
+          { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'succeeded' as const, setIndex: 2 },
+        ],
+        { printMode: 'queue', queueSets: 2 },
+      ),
+    });
+
+    expect(state.items[0].status).toBe('skipped');
+    expect(state.items[1].status).toBe('succeeded');
+  });
+
+  it('批量模式 finish_print 回归：逐文件覆盖状态与原逻辑一致', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf', 'C:\\docs\\b.pdf']);
+    const [idA, idB] = state.items.map((item) => item.id);
+    const summary = createPrintSummary([
+      { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed', message: 'demo' },
+      { queueItemId: idB, path: 'b', fileName: 'b.pdf', status: 'succeeded' },
+    ]);
+    state = queueReducer(state, { type: 'finish_print', summary });
+
+    expect(state.items[0].status).toBe('failed');
+    expect(state.items[0].errorMessage).toBe('demo');
+    expect(state.items[1].status).toBe('succeeded');
+    expect(state.lastSummary).toBe(summary);
+  });
+
+  it('createPrintSummary 兼容旧调用并附加 meta', () => {
+    const results = [
+      { queueItemId: 'a', path: 'a', fileName: 'a.pdf', status: 'succeeded' as const, setIndex: 1 },
+      { queueItemId: 'a', path: 'a', fileName: 'a.pdf', status: 'failed' as const, setIndex: 2, message: 'x' },
+      { queueItemId: 'b', path: 'b', fileName: 'b.pdf', status: 'skipped' as const, setIndex: 1 },
+    ];
+    const legacy = createPrintSummary(results);
+    expect(legacy.succeeded).toBe(1);
+    expect(legacy.failed).toBe(1);
+    expect(legacy.skipped).toBe(1);
+    expect(legacy.printMode).toBeUndefined();
+    expect(legacy.queueSets).toBeUndefined();
+    expect(legacy.results).toBe(results);
+
+    const withMeta = createPrintSummary(results, { printMode: 'queue', queueSets: 3 });
+    expect(withMeta.printMode).toBe('queue');
+    expect(withMeta.queueSets).toBe(3);
+    expect(withMeta.results).toHaveLength(3);
+  });
+});
+
+describe('queueReducer 队列打印模式修复回归', () => {
+  function stateWithItems(paths: string[]) {
+    return queueReducer(createEmptyQueueState(), { type: 'append_files', paths });
+  }
+
+  it('失败单元缺失 setIndex 时不加「第 N 套：」前缀，排序仍按规范化套次', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf']);
+    const idA = state.items[0].id;
+    state = queueReducer(state, {
+      type: 'finish_print',
+      summary: createPrintSummary(
+        [
+          { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed', message: '旧错误' },
+          { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed', setIndex: 3, message: '驱动拒绝' },
+          { queueItemId: idA, path: 'a', fileName: 'a.pdf', status: 'failed', message: '无套次错误' },
+        ],
+        { printMode: 'queue', queueSets: 3 },
+      ),
+    });
+
+    // 缺失 setIndex 规范化按第 1 套排序；只有带数字 setIndex 的单元加前缀。
+    expect(state.items[0].status).toBe('failed');
+    expect(state.items[0].errorMessage).toBe('旧错误；无套次错误；第 3 套：驱动拒绝');
+  });
+
+  it('合并后的全量队列 summary 重算行状态：原成功保持成功，重试成功清空错误', () => {
+    let state = stateWithItems(['C:\\docs\\a.pdf', 'C:\\docs\\b.pdf']);
+    const [idA, idB] = state.items.map((item) => item.id);
+    const unit = (
+      queueItemId: string,
+      setIndex: number,
+      status: 'succeeded' | 'failed',
+      message?: string,
+    ) => ({
+      queueItemId,
+      path: queueItemId,
+      fileName: `${queueItemId}.pdf`,
+      status,
+      setIndex,
+      ...(message ? { message } : {}),
+    });
+
+    // 第一轮：B 第 2 套失败。
+    state = queueReducer(state, {
+      type: 'finish_print',
+      summary: createPrintSummary(
+        [
+          unit(idA, 1, 'succeeded'),
+          unit(idB, 1, 'succeeded'),
+          unit(idA, 2, 'succeeded'),
+          unit(idB, 2, 'failed', '打印机离线'),
+          unit(idA, 3, 'succeeded'),
+          unit(idB, 3, 'succeeded'),
+        ],
+        { printMode: 'queue', queueSets: 3 },
+      ),
+    });
+    expect(state.items[0].status).toBe('succeeded');
+    expect(state.items[1].status).toBe('failed');
+    expect(state.items[1].errorMessage).toBe('第 2 套：打印机离线');
+
+    // 第二轮：仅重试 B 第 2 套成功，合并回全量 6 单元。
+    state = queueReducer(state, {
+      type: 'begin_print',
+      ids: [idB],
+    });
+    state = queueReducer(state, {
+      type: 'finish_print',
+      summary: createPrintSummary(
+        [
+          unit(idA, 1, 'succeeded'),
+          unit(idB, 1, 'succeeded'),
+          unit(idA, 2, 'succeeded'),
+          unit(idB, 2, 'succeeded'),
+          unit(idA, 3, 'succeeded'),
+          unit(idB, 3, 'succeeded'),
+        ],
+        { printMode: 'queue', queueSets: 3 },
+      ),
+    });
+
+    expect(state.lastSummary?.results).toHaveLength(6);
+    expect(state.items.map((item) => item.status)).toEqual(['succeeded', 'succeeded']);
+    expect(state.items.every((item) => item.errorMessage === undefined)).toBe(true);
+  });
+});

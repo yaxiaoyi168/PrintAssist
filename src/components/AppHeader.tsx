@@ -1,11 +1,13 @@
 import { Info, Keyboard, Settings, Sparkles } from 'lucide-react';
 import { AppLogo } from './AppLogo';
+import type { PrintProgress } from '../domain/queueTypes';
 import type { SystemPrinter } from '../shared/contracts/printer';
 
 export interface AppHeaderProps {
   isPrinting: boolean;
   isPaused: boolean;
-  batchProgress: { completed: number; total: number } | null;
+  /** 与 PrintProgress 兼容：批量模式只用 completed/total，队列模式附带套次信息。 */
+  batchProgress: PrintProgress | null;
   itemCount: number;
   selectedPrinter?: SystemPrinter;
   printEnabled: boolean;
@@ -29,6 +31,16 @@ export function AppHeader({
   onCheckUpdate,
   onOpenAbout,
 }: AppHeaderProps) {
+  const queueSetProgressText =
+    isPrinting &&
+    batchProgress &&
+    typeof batchProgress.setIndex === 'number' &&
+    batchProgress.setIndex > 0 &&
+    typeof batchProgress.setTotal === 'number' &&
+    batchProgress.setTotal > 0
+      ? `第 ${batchProgress.setIndex}/${batchProgress.setTotal} 套`
+      : null;
+
   const headerPulseClass = isPrinting
     ? isPaused
       ? 'is-warning'
@@ -55,7 +67,9 @@ export function AppHeader({
         <div className={`status-pulse ${headerPulseClass}`} />
         <span>
           {isPrinting && batchProgress
-            ? `正在打印 ${batchProgress.completed} / ${batchProgress.total}`
+            ? queueSetProgressText
+              ? `正在打印 ${queueSetProgressText} · ${batchProgress.completed} / ${batchProgress.total}`
+              : `正在打印 ${batchProgress.completed} / ${batchProgress.total}`
             : `${itemCount} 个文件在列`}
         </span>
         <span className="header-stat-sep">|</span>

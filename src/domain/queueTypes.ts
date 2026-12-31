@@ -10,6 +10,21 @@ export type QueueItemStatus =
   | 'failed'
   | 'skipped';
 
+export type PrintMode = 'batch' | 'queue';
+
+export const QUEUE_SETS_MIN = 1;
+export const QUEUE_SETS_MAX = 999;
+
+export interface PrintProgress {
+  completed: number;
+  total: number;
+  setIndex?: number;
+  setTotal?: number;
+  itemIndex?: number;
+  itemTotal?: number;
+  queueItemId?: string;
+}
+
 export type SupportedDocumentKind =
   | 'pdf'
   | 'image'
@@ -49,6 +64,7 @@ export interface PrintJobResultItem {
   fileName: string;
   status: 'succeeded' | 'failed' | 'skipped';
   message?: string;
+  setIndex?: number;
 }
 
 export interface PrintJobSummary {
@@ -56,6 +72,13 @@ export interface PrintJobSummary {
   failed: number;
   skipped: number;
   results: PrintJobResultItem[];
+  printMode?: PrintMode;
+  queueSets?: number;
+}
+
+export interface PrintSummaryMeta {
+  printMode?: PrintMode;
+  queueSets?: number;
 }
 
 export interface QueueState {
@@ -68,6 +91,10 @@ export interface QueueState {
   sortRule: QueueSortRule | null;
   /** 用户是否手动拖拽调整过顺序；为 true 时新追加的文件不再按规则重排。 */
   manualOrder: boolean;
+  /** 打印模式：批量（逐文件）或队列（按整套循环）。仅内存，不落盘。 */
+  printMode: PrintMode;
+  /** 队列打印模式的套数（1..=999）。仅内存，不落盘。 */
+  queueSets: number;
 }
 
 /**
@@ -84,5 +111,7 @@ export function createEmptyQueueState(): QueueState {
     lastSummary: null,
     sortRule: { ...DEFAULT_QUEUE_SORT_RULE },
     manualOrder: false,
+    printMode: 'batch',
+    queueSets: 1,
   };
 }

@@ -62,6 +62,15 @@
   --shadow-drawer: -8px 0 36px rgba(15, 23, 42, 0.15);
   
   --transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 工具条紧凑控件尺度（队列模式切换 / 队列套数步进） */
+  --control-height-sm: 30px;
+  --font-size-2xs: 10px;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --gap-xs: 4px;
+  --gap-sm: 6px;
+  --gap-md: 8px;
 }
 
 * {

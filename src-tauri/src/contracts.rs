@@ -73,6 +73,14 @@ fn default_ppt_layout() -> String {
     "slides".to_string()
 }
 
+fn default_print_mode() -> String {
+    "batch".to_string()
+}
+
+fn default_queue_sets() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedPrintSettingsPayload {
@@ -112,10 +120,27 @@ pub struct PrintQueueItemPayload {
     pub password: Option<String>,
 }
 
+/// 队列打印模式下的重试目标：指定某项队列文件在某一套中执行一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintTarget {
+    pub queue_item_id: String,
+    pub set_index: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintBatchRequest {
     pub items: Vec<PrintQueueItemPayload>,
+    /// 打印模式：`batch`（批量打印，默认）/ `queue`（队列打印，整套循环）。
+    #[serde(default = "default_print_mode")]
+    pub print_mode: String,
+    /// 队列套数（仅 `queue` 模式生效），1..=999，默认 1。
+    #[serde(default = "default_queue_sets")]
+    pub queue_sets: u32,
+    /// 队列模式下可选的精准重试目标列表；None 表示完整打印所有套。
+    #[serde(default)]
+    pub targets: Option<Vec<PrintTarget>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +152,9 @@ pub struct PrintBatchResultItem {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 队列打印模式下的套号（1 起计）；批量打印为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +187,10 @@ pub struct PrintBatchProgressEvent {
     pub total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_total: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,5 +303,106 @@ mod tests {
 
         let serialized = serde_json::to_value(&payload).expect("payload should serialize");
         assert_eq!(serialized["pptLayout"], "twoPerPage");
+    }
+
+    fn legacy_item_json() -> serde_json::Value {
+        serde_json::json!({
+            "queueItemId": "q1",
+            "path": "C:\\docs\\a.pdf",
+            "fileName": "a.pdf",
+            "settings": {
+                "printerName": "Office Printer",
+                "colorMode": "monochrome",
+                "sidesMode": "simplex",
+                "flipMode": "longEdge",
+                "copies": 1,
+                "pageRangeMode": "all",
+                "pageRangeExpression": "",
+                "paperSource": null
+            },
+            "allowAssociationFallback": true
+        })
+    }
+
+    #[test]
+    fn deserializes_legacy_batch_request_with_defaults() {
+        let legacy = serde_json::json!({ "items": [legacy_item_json()] });
+        let request: PrintBatchRequest =
+            serde_json::from_value(legacy).expect("legacy request should deserialize");
+        assert_eq!(request.print_mode, "batch");
+        assert_eq!(request.queue_sets, 1);
+        assert_eq!(request.targets, None);
+
+        let serialized = serde_json::to_value(&request).expect("request should serialize");
+        assert_eq!(serialized["printMode"], "batch");
+        assert_eq!(serialized["queueSets"], 1);
+        assert!(serialized["targets"].is_null());
+    }
+
+    #[test]
+    fn deserializes_queue_batch_request_with_targets() {
+        let value = serde_json::json!({
+            "items": [legacy_item_json()],
+            "printMode": "queue",
+            "queueSets": 3,
+            "targets": [{ "queueItemId": "q1", "setIndex": 2 }]
+        });
+        let request: PrintBatchRequest =
+            serde_json::from_value(value).expect("queue request should deserialize");
+        assert_eq!(request.print_mode, "queue");
+        assert_eq!(request.queue_sets, 3);
+        assert_eq!(
+            request.targets,
+            Some(vec![PrintTarget {
+                queue_item_id: "q1".to_string(),
+                set_index: 2,
+            }])
+        );
+        let serialized = serde_json::to_value(&request).expect("request should serialize");
+        assert_eq!(serialized["targets"][0]["queueItemId"], "q1");
+        assert_eq!(serialized["targets"][0]["setIndex"], 2);
+    }
+
+    #[test]
+    fn result_and_progress_events_omit_set_fields_when_none() {
+        let item = PrintBatchResultItem {
+            queue_item_id: "q1".to_string(),
+            path: "C:\\docs\\a.pdf".to_string(),
+            file_name: "a.pdf".to_string(),
+            status: "succeeded".to_string(),
+            message: None,
+            set_index: None,
+        };
+        let value = serde_json::to_value(&item).expect("item should serialize");
+        assert!(value.get("setIndex").is_none());
+
+        let item_with_set = PrintBatchResultItem {
+            set_index: Some(2),
+            ..item
+        };
+        let value = serde_json::to_value(&item_with_set).expect("item should serialize");
+        assert_eq!(value["setIndex"], 2);
+
+        let event = PrintBatchProgressEvent {
+            kind: "started".to_string(),
+            queue_item_id: Some("q1".to_string()),
+            status: None,
+            message: None,
+            completed: Some(0),
+            total: Some(3),
+            timeout_secs: None,
+            set_index: Some(2),
+            set_total: Some(3),
+        };
+        let value = serde_json::to_value(&event).expect("event should serialize");
+        assert_eq!(value["setIndex"], 2);
+        assert_eq!(value["setTotal"], 3);
+
+        let legacy_event: PrintBatchProgressEvent = serde_json::from_value(serde_json::json!({
+            "kind": "paused"
+        }))
+        .expect("legacy event should deserialize");
+        assert_eq!(legacy_event.set_index, None);
+        assert_eq!(legacy_event.set_total, None);
     }
 }

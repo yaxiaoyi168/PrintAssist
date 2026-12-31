@@ -174,9 +174,23 @@
               "minItems": 1,
               "type": "array"
             },
+            "printMode": {
+              "description": "打印模式：batch（默认，批量打印，每个文件打印一次）/ queue（队列打印，按队列顺序整套循环，每套内依次打印全部文件）；缺省为 batch",
+              "enum": [
+                "batch",
+                "queue"
+              ],
+              "type": "string"
+            },
             "printerName": {
               "description": "目标打印机名称；省略时使用系统默认打印机",
               "type": "string"
+            },
+            "queueSets": {
+              "description": "队列套数，仅 printMode=queue 时生效，默认 1；batch 模式下只能为 1 或省略；队列模式下按套循环打印，每套内单文件仍按自身份数连续出纸",
+              "maximum": 999,
+              "minimum": 1,
+              "type": "integer"
             },
             "settings": {
               "additionalProperties": false,
@@ -327,6 +341,27 @@
       }
     ],
     "transport": "streamable-http（HTTP POST JSON-RPC 2.0）"
+  },
+  "printModes": {
+    "default": "batch",
+    "modes": [
+      {
+        "description": "每个队列文件按顺序打印一次，单个文件按自身份数连续出纸；queueSets 必须为 1",
+        "label": "批量打印",
+        "value": "batch"
+      },
+      {
+        "description": "按队列顺序整套循环打印：每套内按队列顺序逐个打印全部文件（单文件仍按自身份数连续出纸），共 queueSets 套；单份失败不中断，继续打完所有套",
+        "label": "队列打印",
+        "value": "queue"
+      }
+    ],
+    "queueSets": {
+      "appliesTo": "queue",
+      "default": 1,
+      "max": 999,
+      "min": 1
+    }
   },
   "printSettings": {
     "defaults": {

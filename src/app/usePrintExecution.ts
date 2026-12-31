@@ -12,7 +12,13 @@ import {
 } from '../api/nativeBridge';
 import { parsePageRangeExpression } from '../domain/pageRange';
 import { logError, logInfo, logWarn } from './logger';
-import { selectPrintableItems, selectSucceededItems } from '../domain/printBatch';
+import {
+  clampQueueSets,
+  mergeQueueRetryResults,
+  selectFailedQueueTargets,
+  selectPrintableItems,
+  selectSucceededItems,
+} from '../domain/printBatch';
 import {
   effectiveSidesMode,
   mergePrintSettings,
@@ -27,12 +33,29 @@ import {
   type PrintSettings,
   type SettingAvailability,
 } from '../domain/printSettings';
-import type { QueueItem, QueueState } from '../domain/queueTypes';
+import type {
+  PrintJobSummary,
+  PrintMode,
+  PrintProgress,
+  QueueItem,
+  QueueState,
+} from '../domain/queueTypes';
 import { createPrintSummary, type QueueAction } from '../features/queue/queueReducer';
 import type { SystemPrinter } from '../shared/contracts/printer';
-import type { PrintQueueItemPayload } from '../shared/contracts/printJob';
+import type { PrintQueueItemPayload, PrintTarget } from '../shared/contracts/printJob';
 
 type BatchSelection = 'printable' | 'failed' | 'succeeded';
+
+interface RunMeta {
+  printMode: PrintMode;
+  queueSets: number;
+  /** 本次运行参与文件顺序（去重的 queueItemId 顺序），用于 itemIndex/itemTotal。 */
+  itemOrder: string[];
+  /** 同一次运行内已失败过的文件，后续套次成功也不把行状态覆盖成 succeeded。 */
+  failedItemIds: Set<string>;
+  /** 事件未携带 setIndex 时推算当前套次。 */
+  currentSetIndex: number;
+}
 
 const REPRINT_CONFIRM_NAME_LIMIT = 8;
 
@@ -55,15 +78,51 @@ export function usePrintExecution({
 }: UsePrintExecutionOptions) {
   const { message, modal } = AntdApp.useApp();
   const printStartLockRef = useRef(false);
+  const runMetaRef = useRef<RunMeta | null>(null);
   const [allowAssociationFallback, setAllowAssociationFallback] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{ completed: number; total: number } | null>(
-    null,
-  );
+  const [batchProgress, setBatchProgress] = useState<PrintProgress | null>(null);
 
   // 批次进度事件：逐份更新状态，并把暂停/超时反馈到界面。
   useEffect(() => {
     const mapStatus = (status?: string | null): 'succeeded' | 'failed' | 'skipped' =>
       status === 'succeeded' ? 'succeeded' : status === 'skipped' ? 'skipped' : 'failed';
+
+    const buildQueueProgress = (
+      meta: RunMeta,
+      progress: { completed?: number | null; total?: number | null; setIndex?: number | null; setTotal?: number | null; queueItemId?: string | null },
+      setIndex: number,
+    ): PrintProgress | null => {
+      if (
+        typeof progress.completed !== 'number' ||
+        typeof progress.total !== 'number' ||
+        progress.total <= 0
+      ) {
+        return null;
+      }
+      const orderIndex = progress.queueItemId
+        ? meta.itemOrder.indexOf(progress.queueItemId)
+        : -1;
+      return {
+        completed: progress.completed,
+        total: progress.total,
+        setIndex,
+        setTotal:
+          typeof progress.setTotal === 'number' && progress.setTotal > 0
+            ? progress.setTotal
+            : meta.queueSets,
+        itemIndex: orderIndex >= 0 ? orderIndex + 1 : undefined,
+        itemTotal: meta.itemOrder.length,
+        queueItemId: progress.queueItemId ?? undefined,
+      };
+    };
+
+    const resolveSetIndex = (meta: RunMeta, explicit?: number | null): number => {
+      if (typeof explicit === 'number' && explicit > 0) {
+        meta.currentSetIndex = explicit;
+        return explicit;
+      }
+      return meta.currentSetIndex;
+    };
 
     return subscribePrintBatchProgress((progress) => {
       switch (progress.kind) {
@@ -83,7 +142,17 @@ export function usePrintExecution({
             `有文件 ${progress.timeoutSecs ?? 180} 秒无响应，已自动暂停整批。该份可能仍在后台打印，重试前请先确认结果；也可继续或停止。`,
           );
           return;
-        case 'started':
+        case 'started': {
+          const meta = runMetaRef.current;
+          if (meta?.printMode === 'queue') {
+            const setIndex = resolveSetIndex(meta, progress.setIndex);
+            const nextProgress = buildQueueProgress(meta, progress, setIndex);
+            if (nextProgress) setBatchProgress(nextProgress);
+            if (progress.queueItemId && !meta.failedItemIds.has(progress.queueItemId)) {
+              dispatch({ type: 'set_item_status', id: progress.queueItemId, status: 'printing' });
+            }
+            return;
+          }
           if (
             typeof progress.completed === 'number' &&
             typeof progress.total === 'number' &&
@@ -95,7 +164,45 @@ export function usePrintExecution({
             dispatch({ type: 'set_item_status', id: progress.queueItemId, status: 'printing' });
           }
           return;
-        case 'finished':
+        }
+        case 'finished': {
+          const meta = runMetaRef.current;
+          if (meta?.printMode === 'queue') {
+            const setIndex = resolveSetIndex(meta, progress.setIndex);
+            const nextProgress = buildQueueProgress(meta, progress, setIndex);
+            if (nextProgress) setBatchProgress(nextProgress);
+            if (progress.queueItemId) {
+              const mappedStatus = mapStatus(progress.status);
+              if (mappedStatus === 'failed') {
+                meta.failedItemIds.add(progress.queueItemId);
+                const rawMessage = progress.message?.trim();
+                dispatch({
+                  type: 'set_item_status',
+                  id: progress.queueItemId,
+                  status: 'failed',
+                  errorMessage: `第 ${setIndex} 套：${rawMessage ? rawMessage : '未知错误'}`,
+                });
+              } else if (!meta.failedItemIds.has(progress.queueItemId)) {
+                // 同一运行内该文件先前已失败：不被后续套次的成功/跳过覆盖，最终由 finish_print 聚合。
+                dispatch({
+                  type: 'set_item_status',
+                  id: progress.queueItemId,
+                  status: mappedStatus,
+                  errorMessage: progress.message ?? undefined,
+                });
+              }
+            }
+            // 事件缺省 setIndex 且刚完成本套最后一个文件时，推算下一份属于下一套。
+            if (
+              typeof progress.setIndex !== 'number' &&
+              progress.queueItemId &&
+              meta.itemOrder.length > 0 &&
+              meta.itemOrder.indexOf(progress.queueItemId) === meta.itemOrder.length - 1
+            ) {
+              meta.currentSetIndex = setIndex + 1;
+            }
+            return;
+          }
           if (
             typeof progress.completed === 'number' &&
             typeof progress.total === 'number' &&
@@ -112,6 +219,7 @@ export function usePrintExecution({
             });
           }
           return;
+        }
         default:
           return;
       }
@@ -279,8 +387,14 @@ export function usePrintExecution({
       return null;
     }
 
-    // 非法页码只隔离该文件本身，不牵连整批：先把非法项挑出来，
-    // 合法项照常组成批次下发（对应 Issue #11-4 的「个别非法项让整批中止」）。
+    return validateAndBuildPayloads(sourceItems);
+  };
+
+  // 非法页码只隔离该文件本身，不牵连整批：先把非法项挑出来，
+  // 合法项照常组成批次下发（对应 Issue #11-4 的「个别非法项让整批中止」）。
+  const validateAndBuildPayloads = (
+    sourceItems: QueueItem[],
+  ): PrintQueueItemPayload[] | null => {
     const invalidPageRangeEntries: Array<{ fileName: string; message: string }> = [];
     const dispatchableItems: QueueItem[] = [];
     for (const item of sourceItems) {
@@ -351,6 +465,7 @@ export function usePrintExecution({
   /** 二次确认：重复打印已成功项会再次出纸，先列明数量与文件名。 */
   const confirmReprintSucceeded = async (
     targets: Array<{ fileName: string }>,
+    options?: { queueSets?: number },
   ): Promise<boolean> =>
     new Promise<boolean>((resolve) => {
       const names = targets.map((target) => target.fileName);
@@ -358,9 +473,13 @@ export function usePrintExecution({
         names.length > REPRINT_CONFIRM_NAME_LIMIT
           ? `${names.slice(0, REPRINT_CONFIRM_NAME_LIMIT).join('、')} 等`
           : names.join('、');
+      const queueNote =
+        options?.queueSets !== undefined
+          ? `队列模式：将按当前队列套数 ${options.queueSets} 套整套重打。`
+          : '';
       modal.confirm({
         title: '重新打印已成功项',
-        content: `将再次打印 ${names.length} 个已成功文件，可能重复消耗纸张。文件：${listed}`,
+        content: `将再次打印 ${names.length} 个已成功文件，可能重复消耗纸张。${queueNote}文件：${listed}`,
         okText: '继续打印',
         cancelText: '取消',
         onOk: () => resolve(true),
@@ -370,36 +489,114 @@ export function usePrintExecution({
 
   const executePayloads = async (
     payloads: PrintQueueItemPayload[],
-    options: { offerQueueClear: boolean },
+    options: {
+      offerQueueClear: boolean;
+      printMode?: PrintMode;
+      queueSets?: number;
+      targets?: PrintTarget[];
+      /** 队列模式精准重试：把本次局部结果合并回原批 summary 后再 dispatch。 */
+      mergeBaseSummary?: PrintJobSummary;
+    },
   ) => {
-    logInfo(
-      'print',
-      `开始打印：${payloads.length} 个文件，打印机：${globalSettings.printerName || '未选择'}`,
-      payloads.map((item) => item.fileName).join('、'),
-    );
-    setBatchProgress({ completed: 0, total: payloads.length });
+    const printMode: PrintMode = options.printMode ?? 'batch';
+    const queueSets = printMode === 'queue' ? clampQueueSets(options.queueSets ?? 1) : 1;
+    const targets = printMode === 'queue' ? options.targets : undefined;
+    const mergeBaseSummary = printMode === 'queue' ? options.mergeBaseSummary : undefined;
+    const buildFinishSummary = (
+      results: Parameters<typeof createPrintSummary>[0],
+    ): PrintJobSummary => {
+      if (mergeBaseSummary) {
+        return mergeQueueRetryResults(mergeBaseSummary.results, results, {
+          printMode: 'queue',
+          queueSets: mergeBaseSummary.queueSets ?? queueSets,
+        });
+      }
+      return createPrintSummary(results, { printMode, queueSets });
+    };
+    const itemOrder: string[] = [];
+    for (const payload of payloads) {
+      if (!itemOrder.includes(payload.queueItemId)) {
+        itemOrder.push(payload.queueItemId);
+      }
+    }
+    const totalUnits =
+      printMode === 'queue'
+        ? targets && targets.length > 0
+          ? targets.length
+          : payloads.length * queueSets
+        : payloads.length;
+
+    if (printMode === 'queue') {
+      logInfo(
+        'print',
+        `开始打印（队列模式 ${queueSets} 套）：${payloads.length} 个文件，打印机：${globalSettings.printerName || '未选择'}`,
+        payloads.map((item) => item.fileName).join('、'),
+      );
+      setBatchProgress({
+        completed: 0,
+        total: totalUnits,
+        setIndex: 1,
+        setTotal: queueSets,
+        itemTotal: payloads.length,
+      });
+    } else {
+      logInfo(
+        'print',
+        `开始打印：${payloads.length} 个文件，打印机：${globalSettings.printerName || '未选择'}`,
+        payloads.map((item) => item.fileName).join('、'),
+      );
+      setBatchProgress({ completed: 0, total: payloads.length });
+    }
+    runMetaRef.current = {
+      printMode,
+      queueSets,
+      itemOrder,
+      failedItemIds: new Set<string>(),
+      currentSetIndex: 1,
+    };
     dispatch({
       type: 'begin_print',
       ids: payloads.map((item) => item.queueItemId),
     });
     try {
-      const batchResult = await runPrintBatch({
-        items: payloads.map((item) => ({ ...item, allowAssociationFallback: true })),
-      });
+      const requestItems = payloads.map((item) => ({
+        ...item,
+        allowAssociationFallback: true,
+      }));
+      const batchResult = await runPrintBatch(
+        printMode === 'queue'
+          ? {
+              items: requestItems,
+              printMode: 'queue',
+              queueSets,
+              ...(targets ? { targets } : {}),
+            }
+          : { items: requestItems },
+      );
       // 后端密码错误带内部标记，展示给用户前去掉标记只留可读文案。
       const results = batchResult.results.map((result) =>
         result.message ? { ...result, message: pdfErrorMessage(result.message) } : result,
       );
       for (const result of results) {
         if (result.status === 'failed') {
-          logError('print', `打印失败：${result.fileName}：${result.message ?? '未知原因'}`);
+          const setPrefix =
+            printMode === 'queue'
+              ? `第 ${typeof result.setIndex === 'number' && result.setIndex > 0 ? result.setIndex : 1} 套：`
+              : '';
+          logError(
+            'print',
+            `打印失败${setPrefix ? `（${setPrefix.slice(0, -1)}）` : ''}：${result.fileName}：${result.message ?? '未知原因'}`,
+          );
         }
       }
       logInfo(
         'print',
         `打印完成：成功 ${batchResult.succeeded}，失败 ${batchResult.failed}，跳过 ${batchResult.skipped}`,
       );
-      dispatch({ type: 'finish_print', summary: createPrintSummary(results) });
+      dispatch({
+        type: 'finish_print',
+        summary: buildFinishSummary(results),
+      });
       // 批次完成结果已由队列内联结果条（PrintSummary）统一承载，这里不再叠加重复 Toast；
       // 单文件快捷打印保留轻提示以便抽屉关闭后即时感知。
       if (!options.offerQueueClear && batchResult.failed === 0) {
@@ -407,21 +604,49 @@ export function usePrintExecution({
       }
     } catch (error) {
       const failureMessage = pdfErrorMessage(toErrorMessage(error)) || '打印执行失败';
+      const payloadById = new Map(payloads.map((item) => [item.queueItemId, item]));
+      const failureResults =
+        printMode === 'queue'
+          ? targets && targets.length > 0
+            ? targets.flatMap((target) => {
+                const payload = payloadById.get(target.queueItemId);
+                if (!payload) return [];
+                return [
+                  {
+                    queueItemId: payload.queueItemId,
+                    path: payload.path,
+                    fileName: payload.fileName,
+                    status: 'failed' as const,
+                    message: failureMessage,
+                    setIndex: target.setIndex,
+                  },
+                ];
+              })
+            : Array.from({ length: queueSets }, (_, index) => index + 1).flatMap((setIndex) =>
+                payloads.map((item) => ({
+                  queueItemId: item.queueItemId,
+                  path: item.path,
+                  fileName: item.fileName,
+                  status: 'failed' as const,
+                  message: failureMessage,
+                  setIndex,
+                })),
+              )
+          : payloads.map((item) => ({
+              queueItemId: item.queueItemId,
+              path: item.path,
+              fileName: item.fileName,
+              status: 'failed' as const,
+              message: failureMessage,
+            }));
       dispatch({
         type: 'finish_print',
-        summary: createPrintSummary(
-          payloads.map((item) => ({
-            queueItemId: item.queueItemId,
-            path: item.path,
-            fileName: item.fileName,
-            status: 'failed' as const,
-            message: failureMessage,
-          })),
-        ),
+        summary: buildFinishSummary(failureResults),
       });
       logError('print', '打印批次执行失败', error);
       message.error(failureMessage);
     } finally {
+      runMetaRef.current = null;
       setBatchProgress(null);
       printStartLockRef.current = false;
     }
@@ -437,28 +662,138 @@ export function usePrintExecution({
     return true;
   };
 
+  /** 队列模式「仅重试失败项」：按失败的「文件 × 套次」单元生成 targets 与对应 payload。 */
+  const buildQueueRetryPayloads = ():
+    | {
+        payloads: PrintQueueItemPayload[];
+        targets: PrintTarget[];
+      }
+    | 'invalid'
+    | null => {
+    const summary = queueState.lastSummary;
+    if (!summary || summary.printMode !== 'queue') {
+      return null;
+    }
+    const selectedTargets = selectFailedQueueTargets(
+      summary.results,
+      queueState.items.map((item) => item.id),
+    );
+    if (selectedTargets.length === 0) {
+      return null;
+    }
+    const itemById = new Map(queueState.items.map((item) => [item.id, item]));
+    const sourceItems: QueueItem[] = [];
+    const seen = new Set<string>();
+    for (const target of selectedTargets) {
+      if (seen.has(target.queueItemId)) continue;
+      const item = itemById.get(target.queueItemId);
+      if (!item) continue;
+      seen.add(target.queueItemId);
+      sourceItems.push(item);
+    }
+    if (sourceItems.length === 0) {
+      return null;
+    }
+    const payloads = validateAndBuildPayloads(sourceItems);
+    if (!payloads) {
+      // 页码校验等错误已由 validateAndBuildPayloads 提示，不再叠加重复告警。
+      return 'invalid';
+    }
+    const payloadIds = new Set(payloads.map((payload) => payload.queueItemId));
+    const targets = selectedTargets.filter((target) => payloadIds.has(target.queueItemId));
+    if (targets.length === 0) {
+      return null;
+    }
+    return { payloads, targets };
+  };
+
   const executePrint = async (onlyFailed = false) => {
     if (!acquirePrintStartLock()) return;
+    const summary = queueState.lastSummary;
+    if (onlyFailed && summary?.printMode === 'queue') {
+      // 历史队列结果：无论当前处于哪种模式，都按失败单元精准补打，并把结果合并回原批 summary。
+      if (!ensurePrintDestination()) {
+        printStartLockRef.current = false;
+        return;
+      }
+      const retry = buildQueueRetryPayloads();
+      if (retry === 'invalid') {
+        printStartLockRef.current = false;
+        return;
+      }
+      if (!retry) {
+        message.warning('当前批次没有可重试的失败项（失败文件可能已被删除），已中止重试');
+        printStartLockRef.current = false;
+        return;
+      }
+      const maxTargetSetIndex = retry.targets.reduce(
+        (max, target) => Math.max(max, target.setIndex),
+        1,
+      );
+      // 避免用户调小套数后后端 setIndex 越界：有效套数取当前/原批次/最大目标套次三者最大值。
+      const effectiveQueueSets = clampQueueSets(
+        Math.max(
+          clampQueueSets(queueState.queueSets),
+          summary.queueSets ?? 1,
+          maxTargetSetIndex,
+        ),
+      );
+      if (!(await confirmOfficePrinting(retry.payloads))) {
+        printStartLockRef.current = false;
+        return;
+      }
+      await executePayloads(retry.payloads, {
+        offerQueueClear: true,
+        printMode: 'queue',
+        queueSets: effectiveQueueSets,
+        targets: retry.targets,
+        mergeBaseSummary: summary,
+      });
+      return;
+    }
+
+    if (!onlyFailed && queueState.printMode === 'queue') {
+      const payloads = buildBatchPayload('printable');
+      if (!payloads || !(await confirmOfficePrinting(payloads))) {
+        printStartLockRef.current = false;
+        return;
+      }
+      await executePayloads(payloads, {
+        offerQueueClear: true,
+        printMode: 'queue',
+        queueSets: clampQueueSets(queueState.queueSets),
+      });
+      return;
+    }
+
+    // 批量语义：批量模式全量打印，或 lastSummary 非队列结果时的「仅重试失败」，
+    // 请求只传 { items }，不带 printMode/queueSets/targets，也不乘 queueSets。
     const payloads = buildBatchPayload(onlyFailed ? 'failed' : 'printable');
     if (!payloads || !(await confirmOfficePrinting(payloads))) {
       printStartLockRef.current = false;
       return;
     }
-    await executePayloads(payloads, { offerQueueClear: true });
+    await executePayloads(payloads, { offerQueueClear: true, printMode: 'batch' });
   };
 
   const executeReprintSucceeded = async () => {
     if (!acquirePrintStartLock()) return;
+    const isQueueMode = queueState.printMode === 'queue';
+    const queueSets = isQueueMode ? clampQueueSets(queueState.queueSets) : undefined;
     const payloads = buildBatchPayload('succeeded');
     if (!payloads || !(await confirmOfficePrinting(payloads))) {
       printStartLockRef.current = false;
       return;
     }
-    if (!(await confirmReprintSucceeded(payloads))) {
+    if (!(await confirmReprintSucceeded(payloads, queueSets !== undefined ? { queueSets } : undefined))) {
       printStartLockRef.current = false;
       return;
     }
-    await executePayloads(payloads, { offerQueueClear: true });
+    await executePayloads(payloads, {
+      offerQueueClear: true,
+      printMode: isQueueMode ? 'queue' : 'batch',
+      ...(queueSets !== undefined ? { queueSets } : {}),
+    });
   };
 
   const executeSinglePrint = async (item: QueueItem, override: FileSettingsOverride) => {

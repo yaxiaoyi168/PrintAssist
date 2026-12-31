@@ -542,6 +542,103 @@
   gap: 8px;
   flex-shrink: 0;
   margin-left: auto;
+  flex-wrap: nowrap;
+}
+
+/* ========== 队列打印模式切换与队列套数 ========== */
+.queue-mode-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-md);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.queue-mode-seg-wrap {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.queue-mode-segmented {
+  height: var(--control-height-sm);
+  padding: 2px;
+}
+
+.queue-mode-segmented .seg-btn {
+  height: 100%;
+  padding: 0 10px;
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+.queue-mode-segmented .seg-btn:focus-visible,
+.queue-sets-stepper .stepper-btn:focus-visible {
+  outline: 2px solid var(--primary-border);
+  outline-offset: 1px;
+}
+
+.queue-sets-group {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-sm);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.queue-sets-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.queue-sets-stepper {
+  width: 108px;
+  height: var(--control-height-sm);
+  padding: 1px;
+}
+
+.queue-sets-stepper .stepper-btn {
+  width: 26px;
+  height: calc(var(--control-height-sm) - 6px);
+  flex-shrink: 0;
+}
+
+.queue-sets-stepper .stepper-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.queue-sets-stepper .stepper-val {
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.queue-sets-stepper.is-locked {
+  opacity: 0.65;
+}
+
+.queue-mode-hint {
+  font-size: var(--font-size-2xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 队列模式进行中的套次/文件进度（顶部工具条） */
+.queue-set-progress {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-height-sm);
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: var(--primary-light);
+  border: 1px solid var(--primary-border);
+  color: var(--primary);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn-ghost-danger {

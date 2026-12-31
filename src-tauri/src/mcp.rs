@@ -41,11 +41,162 @@ use crate::documents::detect_document_kind;
 use crate::documents::page_range::parse_page_range_expression;
 use crate::ingress::{collect_path_argument, is_supported_file, natural_compare};
 use crate::printers;
+use crate::printing::batch::MAX_QUEUE_SETS;
 
 const SORT_FIELDS: [&str; 4] = ["name", "added", "modified", "created"];
 pub const MCP_MIN_PORT: u16 = 1024;
 pub const MCP_MAX_PORT: u16 = 65535;
 const MCP_CONFIG_FILE_NAME: &str = "mcp-settings.json";
+/// 预览中队列出纸顺序超过该打印单元数时折叠中间各套。
+const PREVIEW_MAX_QUEUE_UNITS: usize = 40;
+
+/// 解析 prepare_print 的顶层 printMode / queueSets 参数并校验组合约束。
+fn parse_print_mode_args(
+    print_mode: Option<&Value>,
+    queue_sets: Option<&Value>,
+) -> Result<(String, u32), String> {
+    let mode = match print_mode {
+        None | Some(Value::Null) => "batch".to_string(),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed == "batch" || trimmed == "queue" {
+                trimmed.to_string()
+            } else {
+                return Err(format!(
+                    "printMode 不支持取值「{text}」，可选值：batch / queue"
+                ));
+            }
+        }
+        Some(_) => return Err("printMode 必须是字符串（batch 或 queue）".to_string()),
+    };
+    let sets = match queue_sets {
+        None | Some(Value::Null) => 1_u32,
+        Some(Value::Number(number)) => {
+            let value = number
+                .as_u64()
+                .ok_or_else(|| "queueSets 必须是 1–999 的整数".to_string())?;
+            if !(1..=MAX_QUEUE_SETS as u64).contains(&value) {
+                return Err(format!(
+                    "queueSets 超出范围：允许 1–{MAX_QUEUE_SETS}，收到 {value}"
+                ));
+            }
+            value as u32
+        }
+        Some(_) => return Err("queueSets 必须是 1–999 的整数".to_string()),
+    };
+    if mode == "batch" && sets != 1 {
+        return Err(format!(
+            "queueSets 仅在队列打印模式（printMode=queue）生效；批量打印模式下 queueSets 必须为 1，收到 {sets}"
+        ));
+    }
+    Ok((mode, sets))
+}
+
+fn is_queue_print_mode(print_mode: &str) -> bool {
+    print_mode == "queue"
+}
+
+/// 生成预览中的按套出纸顺序行。
+///
+/// 仅按打印单元总数（文件数 × 套数）判断：不超过阈值时完整列出全部套；超过阈值时
+/// 折叠中间各套——列出第 1 套、第 2 套、中间省略说明与最后一套（套数不足 3 时列出
+/// 首尾/全部并给出说明，不重复列同一套）。
+fn queue_order_lines(file_names: &[String], queue_sets: u32) -> Vec<String> {
+    let line_for = |set: u32| -> String {
+        let order = file_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| format!("{}. {}", index + 1, name))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        format!("- 第 {set} 套：{order}")
+    };
+    let total_units = file_names.len() * queue_sets as usize;
+    if total_units <= PREVIEW_MAX_QUEUE_UNITS {
+        return (1..=queue_sets).map(line_for).collect();
+    }
+    if queue_sets == 1 {
+        return vec![
+            line_for(1),
+            format!(
+                "- 注意：总打印单元数 {total_units} 超过 {PREVIEW_MAX_QUEUE_UNITS}，但仅 1 套，没有可折叠的中间套；以上为该套全部 {} 个文件的出纸顺序。",
+                file_names.len()
+            ),
+        ];
+    }
+    if queue_sets == 2 {
+        return vec![
+            line_for(1),
+            line_for(2),
+            format!(
+                "- 注意：总打印单元数 {total_units} 超过 {PREVIEW_MAX_QUEUE_UNITS}，但仅 2 套，已列出全部套（无中间套可省略）。"
+            ),
+        ];
+    }
+    let mut lines = vec![line_for(1), line_for(2)];
+    if queue_sets > 3 {
+        lines.push(format!(
+            "- ……中间省略第 3–{} 套（共 {} 套，每套顺序与第 1 套相同，仅套号不同；总打印单元数 {total_units} 超过 {PREVIEW_MAX_QUEUE_UNITS}）……",
+            queue_sets - 1,
+            queue_sets
+        ));
+    }
+    lines.push(line_for(queue_sets));
+    lines
+}
+
+/// 预览中的「打印模式与队列套数」段落。
+fn build_print_mode_section(print_mode: &str, queue_sets: u32, items: &[PlanItem]) -> String {
+    let file_names: Vec<String> = items.iter().map(|item| item.file_name.clone()).collect();
+    let queue = is_queue_print_mode(print_mode);
+    let total_units = queue_sets as usize * items.len();
+    let mut section = String::new();
+    let _ = writeln!(section, "## 打印模式与队列套数");
+    let _ = writeln!(section);
+    let _ = writeln!(
+        section,
+        "- 打印模式：{}",
+        if queue {
+            "队列打印（queue）"
+        } else {
+            "批量打印（batch）"
+        }
+    );
+    if queue {
+        let _ = writeln!(section, "- 队列套数：{queue_sets}");
+        let _ = writeln!(
+            section,
+            "- 总打印单元数：{total_units}（{queue_sets} 套 × {} 个文件）",
+            items.len()
+        );
+        let _ = writeln!(
+            section,
+            "- 出纸顺序说明：按队列顺序整套循环——每套内按下方文件顺序逐个打印（单文件仍按自身份数连续出纸），一套打完再进入下一套；单份失败不中断，继续打完所有套。"
+        );
+        let _ = writeln!(section);
+        let _ = writeln!(section, "**按套出纸顺序**：");
+        let _ = writeln!(section);
+        for line in queue_order_lines(&file_names, queue_sets) {
+            let _ = writeln!(section, "{line}");
+        }
+    } else {
+        let _ = writeln!(
+            section,
+            "- 队列套数：1（批量打印模式固定 1 套；queueSets 仅在队列打印模式生效）"
+        );
+        let _ = writeln!(
+            section,
+            "- 总打印单元数：{total_units}（1 套 × {} 个文件）",
+            items.len()
+        );
+        let _ = writeln!(
+            section,
+            "- 出纸顺序说明：按下方打印顺序对照每个文件打印一次，每个文件按自身份数连续出纸。"
+        );
+    }
+    let _ = writeln!(section);
+    section
+}
 
 /// MCP 持久化配置（保存在用户本地数据目录）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -861,6 +1012,8 @@ struct PrintPlan {
     expires_at_ms: i64,
     user_request: Option<String>,
     printer_name: String,
+    print_mode: String,
+    queue_sets: u32,
     settings: SettingsPlan,
     items: Vec<PlanItem>,
     issues: Vec<PlanIssue>,
@@ -1614,6 +1767,8 @@ fn build_preview_markdown(
     printer: &SystemPrinter,
     printer_is_explicit: bool,
     settings: &SettingsPlan,
+    print_mode: &str,
+    queue_sets: u32,
     ordered: &[Candidate],
     items: &[PlanItem],
     issues: &[PlanIssue],
@@ -1727,6 +1882,8 @@ fn build_preview_markdown(
     );
     let _ = writeln!(preview, "- PowerPoint 版面：{}", settings.ppt_layout);
     let _ = writeln!(preview);
+
+    preview.push_str(&build_print_mode_section(print_mode, queue_sets, items));
 
     let _ = writeln!(
         preview,
@@ -1873,6 +2030,8 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
         "sort",
         "order",
         "settings",
+        "printMode",
+        "queueSets",
     ];
     if let Some(unknown) = map.keys().find(|key| !allowed_keys.contains(&key.as_str())) {
         return Err(format!(
@@ -1932,6 +2091,9 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
     };
 
     let settings = resolve_settings(settings_input.as_ref())?;
+
+    let (print_mode, queue_sets) =
+        parse_print_mode_args(map.get("printMode"), map.get("queueSets"))?;
 
     let manifest = capabilities::manifest();
     let sort_defaults = &manifest["sortOptions"]["default"];
@@ -2088,6 +2250,8 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
         &printer,
         printer_is_explicit,
         &settings,
+        &print_mode,
+        queue_sets,
         &ordered,
         &items,
         &issues,
@@ -2111,7 +2275,7 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
         })
     };
 
-    let response = json!({
+    let mut response = json!({
         "planId": plan_id,
         "confirmationToken": token,
         "createdAt": now,
@@ -2122,6 +2286,8 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
         "blockingIssueCount": blocking_count,
         "preview": preview,
         "printer": printer_summary(&printer),
+        "printMode": print_mode,
+        "queueSets": queue_sets,
         "settings": settings,
         "sort": sort_meta,
         "items": items,
@@ -2132,6 +2298,14 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
             "appVersion": manifest["app"]["version"]
         }
     });
+    if is_queue_print_mode(&print_mode) {
+        if let Some(object) = response.as_object_mut() {
+            object.insert(
+                "totalUnits".to_string(),
+                json!(queue_sets as usize * items.len()),
+            );
+        }
+    }
 
     let plan = PrintPlan {
         id: plan_id,
@@ -2140,6 +2314,8 @@ fn prepare_plan(arguments: &Value) -> Result<PreparedPlan, String> {
         expires_at_ms,
         user_request,
         printer_name: printer.name.clone(),
+        print_mode,
+        queue_sets,
         settings,
         items,
         issues,
@@ -2285,11 +2461,22 @@ fn execute_print_with(app: &AppHandle, arguments: &Value) -> Result<(String, Val
         })
         .collect();
 
+    let queue = is_queue_print_mode(&plan.print_mode);
+    let total_units = if queue {
+        plan.queue_sets as usize * payload_items.len()
+    } else {
+        payload_items.len()
+    };
     crate::logging::info(
         "mcp",
         &format!(
-            "MCP 执行打印：{}，{} 个文件，打印机：{}",
+            "MCP 执行打印：{}，{}，{} 个文件（共 {total_units} 个打印单元），打印机：{}",
             plan.id,
+            if queue {
+                format!("队列打印 {} 套", plan.queue_sets)
+            } else {
+                "批量打印".to_string()
+            },
             payload_items.len(),
             plan.printer_name
         ),
@@ -2299,29 +2486,50 @@ fn execute_print_with(app: &AppHandle, arguments: &Value) -> Result<(String, Val
         app.clone(),
         PrintBatchRequest {
             items: payload_items,
+            print_mode: plan.print_mode.clone(),
+            queue_sets: plan.queue_sets,
+            targets: None,
         },
     ));
 
     match outcome {
         Ok(result) => {
-            let mut text = format!(
-                "打印批次完成（planId={}）：成功 {}，失败 {}，跳过 {}（共 {} 个文件）",
-                plan.id,
-                result.succeeded,
-                result.failed,
-                result.skipped,
-                plan.items.len()
-            );
+            let mut text = if queue {
+                format!(
+                    "打印批次完成（planId={}，队列打印 {} 套）：成功 {}，失败 {}，跳过 {}（共 {} 个打印单元，{} 个文件）",
+                    plan.id,
+                    plan.queue_sets,
+                    result.succeeded,
+                    result.failed,
+                    result.skipped,
+                    total_units,
+                    plan.items.len()
+                )
+            } else {
+                format!(
+                    "打印批次完成（planId={}）：成功 {}，失败 {}，跳过 {}（共 {} 个文件）",
+                    plan.id,
+                    result.succeeded,
+                    result.failed,
+                    result.skipped,
+                    plan.items.len()
+                )
+            };
             for item in &result.results {
                 let status_label = match item.status.as_str() {
                     "succeeded" => "成功",
                     "skipped" => "跳过",
                     _ => "失败",
                 };
+                let set_label = item
+                    .set_index
+                    .map(|set| format!("第 {set} 套 "))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     text,
-                    "- [{}] {} {}{}",
+                    "- [{}] {}{} {}{}",
                     status_label,
+                    set_label,
                     item.file_name,
                     item.path,
                     item.message
@@ -2330,12 +2538,19 @@ fn execute_print_with(app: &AppHandle, arguments: &Value) -> Result<(String, Val
                         .unwrap_or_default()
                 );
             }
-            let structured = json!({
+            let mut structured = json!({
                 "planId": plan.id,
                 "printerName": plan.printer_name,
+                "printMode": plan.print_mode,
+                "queueSets": plan.queue_sets,
                 "executed": true,
                 "result": result
             });
+            if queue {
+                if let Some(object) = structured.as_object_mut() {
+                    object.insert("totalUnits".to_string(), json!(total_units));
+                }
+            }
             Ok((text, structured))
         }
         Err(error) => {
@@ -2592,5 +2807,183 @@ mod tests {
         let denied = std::io::Error::new(ErrorKind::PermissionDenied, "permission denied");
         let msg2 = friendly_bind_error(38471, &denied);
         assert!(msg2.contains("权限"));
+    }
+
+    #[test]
+    fn parses_print_mode_and_queue_sets_with_batch_defaults() {
+        let (mode, sets) = parse_print_mode_args(None, None).expect("默认应为批量打印 1 套");
+        assert_eq!(mode, "batch");
+        assert_eq!(sets, 1);
+
+        let (mode, sets) = parse_print_mode_args(Some(&json!("queue")), Some(&json!(3)))
+            .expect("队列打印 3 套应通过");
+        assert_eq!(mode, "queue");
+        assert_eq!(sets, 3);
+
+        let (mode, sets) =
+            parse_print_mode_args(Some(&json!("batch")), Some(&json!(1))).expect("批量 1 套应通过");
+        assert_eq!(mode, "batch");
+        assert_eq!(sets, 1);
+
+        let invalid_mode = parse_print_mode_args(Some(&json!("turbo")), None).unwrap_err();
+        assert!(invalid_mode.contains("printMode"));
+        let non_string_mode = parse_print_mode_args(Some(&json!(1)), None).unwrap_err();
+        assert!(non_string_mode.contains("printMode"));
+
+        for bad_sets in [json!(0), json!(1000), json!(-1), json!(1.5), json!("3")] {
+            let error = parse_print_mode_args(Some(&json!("queue")), Some(&bad_sets)).unwrap_err();
+            assert!(error.contains("queueSets"), "bad sets {bad_sets}: {error}");
+        }
+
+        let batch_with_sets =
+            parse_print_mode_args(Some(&json!("batch")), Some(&json!(3))).unwrap_err();
+        assert!(batch_with_sets.contains("queueSets"));
+        assert!(batch_with_sets.contains("队列打印"));
+    }
+
+    #[test]
+    fn rejects_invalid_print_mode_arguments_in_prepare_plan() {
+        let invalid_mode = prepare_plan(&json!({
+            "paths": ["C:\\not-used.pdf"],
+            "printMode": "turbo"
+        }))
+        .expect_err("非法 printMode 应报错");
+        assert!(invalid_mode.contains("printMode"));
+
+        let batch_sets = prepare_plan(&json!({
+            "paths": ["C:\\not-used.pdf"],
+            "printMode": "batch",
+            "queueSets": 2
+        }))
+        .expect_err("batch 模式 queueSets 非 1 应报错");
+        assert!(batch_sets.contains("queueSets"));
+    }
+
+    fn plan_item(index: usize, file_name: &str) -> PlanItem {
+        PlanItem {
+            index,
+            queue_item_id: format!("mcp-plan-{index}"),
+            path: format!("C:\\docs\\{file_name}"),
+            file_name: file_name.to_string(),
+            kind: "pdf".to_string(),
+            kind_label: "PDF".to_string(),
+            previewable: true,
+            page_count: Some(1),
+            page_range_supported: Some(true),
+            sort_basis: "文件名自然排序".to_string(),
+        }
+    }
+
+    #[test]
+    fn queue_order_lines_expand_each_set_in_item_order() {
+        let names = vec!["a.pdf".to_string(), "b.pdf".to_string()];
+        let lines = queue_order_lines(&names, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "- 第 1 套：1. a.pdf → 2. b.pdf",
+                "- 第 2 套：1. a.pdf → 2. b.pdf",
+                "- 第 3 套：1. a.pdf → 2. b.pdf",
+            ]
+        );
+    }
+
+    #[test]
+    fn queue_order_lines_fold_middle_sets_when_units_exceed_threshold() {
+        let names: Vec<String> = (1..=2).map(|i| format!("f{i}.pdf")).collect();
+        // 2 个文件 × 25 套 = 50 个打印单元 > 40
+        let lines = queue_order_lines(&names, 25);
+        assert_eq!(lines.len(), 4, "应展示第 1 套、第 2 套、省略说明与最后一套");
+        assert!(lines[0].starts_with("- 第 1 套：1. f1.pdf → 2. f2.pdf"));
+        assert!(lines[1].starts_with("- 第 2 套："));
+        assert!(lines[2].contains("省略"));
+        assert!(lines[2].contains("3–24"));
+        assert!(lines[3].starts_with("- 第 25 套："));
+
+        // 与套数无关，仅按单元总数判断：1 个文件 × 41 套 = 41 单元也折叠
+        let one = vec!["only.pdf".to_string()];
+        let lines = queue_order_lines(&one, 41);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with("- 第 1 套：1. only.pdf"));
+        assert!(lines[1].starts_with("- 第 2 套："));
+        assert!(lines[2].contains("省略"));
+        assert!(lines[2].contains("3–40"));
+        assert!(lines[3].starts_with("- 第 41 套："));
+
+        // 套数为 3 且超阈值：第 1、2、3 套恰好是首两套与最后一套，无中间套可省略
+        let lines = queue_order_lines(&names, 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("- 第 1 套："));
+        assert!(lines[1].starts_with("- 第 2 套："));
+        assert!(lines[2].starts_with("- 第 3 套："));
+
+        // 未超过阈值：完整列出全部套
+        let lines = queue_order_lines(&names, 20);
+        assert_eq!(lines.len(), 20);
+    }
+
+    #[test]
+    fn queue_order_lines_fold_when_many_files_and_few_sets() {
+        let many: Vec<String> = (1..=100).map(|i| format!("f{i}.pdf")).collect();
+
+        // 100 文件 × 1 套 = 100 单元 > 40：仅 1 套，列出该套并说明无法折叠
+        let lines = queue_order_lines(&many, 1);
+        assert_eq!(lines.len(), 2, "1 套时只列 1 套并附说明");
+        assert!(lines[0].starts_with("- 第 1 套：1. f1.pdf → "));
+        assert!(lines[0].contains("100. f100.pdf"));
+        assert!(lines[1].contains("超过 40"));
+        assert!(lines[1].contains("仅 1 套"));
+        assert!(!lines.iter().any(|line| line.starts_with("- 第 2 套：")));
+
+        // 50 文件 × 2 套 = 100 单元 > 40：仅 2 套，列出第 1、2 套并说明无中间套
+        let fifty: Vec<String> = (1..=50).map(|i| format!("f{i}.pdf")).collect();
+        let lines = queue_order_lines(&fifty, 2);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("- 第 1 套："));
+        assert!(lines[1].starts_with("- 第 2 套："));
+        assert!(lines[2].contains("仅 2 套"));
+        assert!(lines[2].contains("超过 40"));
+        assert!(!lines.iter().any(|line| line.contains("中间省略")));
+
+        // 20 文件 × 3 套 = 60 单元 > 40：列出第 1、2、3 套，不插省略说明
+        let twenty: Vec<String> = (1..=20).map(|i| format!("f{i}.pdf")).collect();
+        let lines = queue_order_lines(&twenty, 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].starts_with("- 第 3 套："));
+        assert!(!lines.iter().any(|line| line.contains("中间省略")));
+
+        // 15 文件 × 4 套 = 60 单元 > 40：第 1、2 套 + 省略第 3 套 + 第 4 套
+        let fifteen: Vec<String> = (1..=15).map(|i| format!("f{i}.pdf")).collect();
+        let lines = queue_order_lines(&fifteen, 4);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[2].contains("省略"));
+        assert!(lines[2].contains("3–3"));
+        assert!(lines[3].starts_with("- 第 4 套："));
+
+        // 阈值边界 40 单元（2 文件 × 20 套）完整列出；41 单元（1 文件 × 41 套）折叠
+        let two = vec!["a.pdf".to_string(), "b.pdf".to_string()];
+        assert_eq!(queue_order_lines(&two, 20).len(), 20);
+        assert!(queue_order_lines(&two, 21)
+            .iter()
+            .any(|line| line.contains("省略")));
+    }
+
+    #[test]
+    fn print_mode_section_describes_queue_and_batch_modes() {
+        let items = vec![plan_item(0, "a.pdf"), plan_item(1, "b.pdf")];
+
+        let queue_section = build_print_mode_section("queue", 3, &items);
+        assert!(queue_section.contains("队列打印（queue）"));
+        assert!(queue_section.contains("队列套数：3"));
+        assert!(queue_section.contains("总打印单元数：6（3 套 × 2 个文件）"));
+        assert!(queue_section.contains("出纸顺序说明"));
+        assert!(queue_section.contains("- 第 1 套：1. a.pdf → 2. b.pdf"));
+        assert!(queue_section.contains("- 第 3 套：1. a.pdf → 2. b.pdf"));
+
+        let batch_section = build_print_mode_section("batch", 1, &items);
+        assert!(batch_section.contains("批量打印（batch）"));
+        assert!(batch_section.contains("队列套数：1"));
+        assert!(batch_section.contains("总打印单元数：2（1 套 × 2 个文件）"));
+        assert!(!batch_section.contains("第 1 套："));
     }
 }

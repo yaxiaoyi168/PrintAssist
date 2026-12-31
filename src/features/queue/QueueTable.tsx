@@ -8,6 +8,7 @@ import {
   FileText,
   GripVertical,
   Inbox,
+  Loader2,
   Maximize2,
   Palette,
   Presentation,
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react';
 import { App as AntdApp, Tooltip } from 'antd';
-import type { QueueItem } from '../../domain/queueTypes';
+import type { PrintMode, PrintProgress, QueueItem } from '../../domain/queueTypes';
 import { SORT_FIELD_LABELS } from '../../domain/queueSort';
 import { formatQueueTimestamp, type QueueTimeField } from '../../domain/queueTimeColumn';
 import { describePageRange } from '../../domain/pageRange';
@@ -74,6 +75,10 @@ export interface QueueTableProps {
   onUpdateOverride: (id: string, override: FileSettingsOverride) => void;
   onPickFiles?: () => void;
   summarySlot?: ReactNode;
+  /** 打印模式：批量（默认）或队列整套循环；队列模式下行内状态带上当前套次。 */
+  printMode?: PrintMode;
+  /** 当前批次实时进度；队列模式下据此高亮正在打印文件的套次。 */
+  batchProgress?: PrintProgress | null;
 }
 
 export function QueueTable({
@@ -102,8 +107,22 @@ export function QueueTable({
   onUpdateOverride,
   onPickFiles,
   summarySlot,
+  printMode = 'batch',
+  batchProgress = null,
 }: QueueTableProps) {
   const { message } = AntdApp.useApp();
+
+  // 队列模式：当前正在打印的行展示「第 x/y 套打印中」，缺失套次字段时安全退化为「正在打印」。
+  const isQueueMode = printMode === 'queue';
+  const activeSetLabel =
+    batchProgress &&
+    typeof batchProgress.setIndex === 'number' &&
+    batchProgress.setIndex > 0 &&
+    typeof batchProgress.setTotal === 'number' &&
+    batchProgress.setTotal > 0
+      ? `第 ${batchProgress.setIndex}/${batchProgress.setTotal} 套`
+      : null;
+  const activeQueueItemId = batchProgress?.queueItemId ?? null;
 
   const handleQuickToggleColor = (item: QueueItem) => {
     if (isPrinting) return;
@@ -492,7 +511,16 @@ export function QueueTable({
                   </div>
 
                   <div className="status-cell">
-                    {renderStatusBadge(item.status, item.errorMessage)}
+                    {isQueueMode &&
+                    item.status === 'printing' &&
+                    (activeQueueItemId === null || activeQueueItemId === item.id) ? (
+                      <span className="status-badge status-printing">
+                        <Loader2 size={12} className="spin" />{' '}
+                        {activeSetLabel ? `${activeSetLabel}打印中` : '正在打印'}
+                      </span>
+                    ) : (
+                      renderStatusBadge(item.status, item.errorMessage)
+                    )}
                   </div>
 
                   <div className="actions-cell">

@@ -62,6 +62,8 @@ export interface PrintBatchProgress {
   completed?: number | null;
   total?: number | null;
   timeoutSecs?: number | null;
+  setIndex?: number | null;
+  setTotal?: number | null;
 }
 
 export async function pausePrintBatch(): Promise<void> {

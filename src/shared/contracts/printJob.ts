@@ -7,6 +7,9 @@ import type {
   PptLayout,
   SidesMode,
 } from '../../domain/printSettings';
+import type { PrintMode } from '../../domain/queueTypes';
+
+export type { PrintMode } from '../../domain/queueTypes';
 
 export interface ResolvedPrintSettingsPayload {
   printerName: string;
@@ -38,8 +41,16 @@ export interface PrintQueueItemPayload {
   password?: string;
 }
 
+export interface PrintTarget {
+  queueItemId: string;
+  setIndex: number;
+}
+
 export interface PrintBatchRequest {
   items: PrintQueueItemPayload[];
+  printMode?: PrintMode;
+  queueSets?: number;
+  targets?: PrintTarget[];
 }
 
 export interface PrintBatchResultItem {
@@ -48,6 +59,7 @@ export interface PrintBatchResultItem {
   fileName: string;
   status: 'succeeded' | 'failed' | 'skipped';
   message?: string;
+  setIndex?: number;
 }
 
 export interface PrintBatchResult {

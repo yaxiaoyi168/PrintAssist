@@ -118,6 +118,17 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                             },
                             "pptLayout": { "type": "string", "enum": ["slides", "twoPerPage"] }
                         }
+                    },
+                    "printMode": {
+                        "type": "string",
+                        "enum": ["batch", "queue"],
+                        "description": "打印模式：batch（默认，批量打印，每个文件打印一次）/ queue（队列打印，按队列顺序整套循环，每套内依次打印全部文件）；缺省为 batch"
+                    },
+                    "queueSets": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 999,
+                        "description": "队列套数，仅 printMode=queue 时生效，默认 1；batch 模式下只能为 1 或省略；队列模式下按套循环打印，每套内单文件仍按自身份数连续出纸"
                     }
                 }
             }
@@ -309,6 +320,22 @@ pub fn manifest() -> Value {
                 "paperSource": "仅当编号存在于目标打印机驱动上报的进纸盒列表时有效"
             }
         },
+        "printModes": {
+            "default": "batch",
+            "modes": [
+                {
+                    "value": "batch",
+                    "label": "批量打印",
+                    "description": "每个队列文件按顺序打印一次，单个文件按自身份数连续出纸；queueSets 必须为 1"
+                },
+                {
+                    "value": "queue",
+                    "label": "队列打印",
+                    "description": "按队列顺序整套循环打印：每套内按队列顺序逐个打印全部文件（单文件仍按自身份数连续出纸），共 queueSets 套；单份失败不中断，继续打完所有套"
+                }
+            ],
+            "queueSets": { "min": 1, "max": 999, "default": 1, "appliesTo": "queue" }
+        },
         "sortOptions": {
             "default": { "field": "name", "direction": "asc" },
             "fields": [
@@ -420,6 +447,26 @@ mod tests {
         for tool in &tools {
             assert!(tool.get("inputSchema").is_some(), "工具缺少 inputSchema");
         }
+    }
+
+    #[test]
+    fn prepare_print_schema_declares_queue_print_arguments() {
+        let tools = mcp_tool_definitions();
+        let prepare = tools
+            .iter()
+            .find(|tool| tool["name"] == "prepare_print")
+            .expect("prepare_print 工具");
+        let properties = &prepare["inputSchema"]["properties"];
+        assert_eq!(properties["printMode"]["type"], "string");
+        assert_eq!(properties["printMode"]["enum"], json!(["batch", "queue"]));
+        assert_eq!(properties["queueSets"]["type"], "integer");
+        assert_eq!(properties["queueSets"]["minimum"], 1);
+        assert_eq!(properties["queueSets"]["maximum"], 999);
+
+        let manifest = manifest();
+        assert_eq!(manifest["printModes"]["default"], "batch");
+        assert_eq!(manifest["printModes"]["queueSets"]["min"], 1);
+        assert_eq!(manifest["printModes"]["queueSets"]["max"], 999);
     }
 
     #[test]

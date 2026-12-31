@@ -13,7 +13,9 @@ use crate::contracts::{
 };
 use crate::ingress::{collect_path_argument, is_supported_file};
 use crate::printers;
-use crate::printing::batch::{drive_batch, BatchControl, BatchEvent, DEFAULT_ITEM_TIMEOUT};
+use crate::printing::batch::{
+    build_batch_plan, drive_plan, BatchControl, BatchEvent, DEFAULT_ITEM_TIMEOUT, PRINT_MODE_QUEUE,
+};
 use crate::printing::job_runner::print_single_item_with_printer;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -310,6 +312,16 @@ pub async fn run_print_batch_core(
     app: AppHandle,
     request: PrintBatchRequest,
 ) -> Result<PrintBatchResult, String> {
+    let plan = build_batch_plan(
+        &request.items,
+        &request.print_mode,
+        request.queue_sets,
+        request.targets.as_deref(),
+    )
+    .map_err(|error| {
+        crate::logging::warn("print", &format!("打印批次参数校验失败：{error}"));
+        error
+    })?;
     let control = Arc::new(BatchControl::new());
     {
         let mut slot = active_batch_slot()
@@ -324,15 +336,22 @@ pub async fn run_print_batch_core(
     let _active_batch = ActiveBatchGuard;
 
     let item_count = request.items.len();
+    let total_units = plan.units.len();
+    let queue_sets = plan.queue_sets;
+    let is_queue_mode = plan.print_mode == PRINT_MODE_QUEUE;
     let printer_name = request
         .items
         .first()
         .map(|item| item.settings.printer_name.clone())
         .unwrap_or_default();
-    crate::logging::info(
-        "print",
-        &format!("打印批次开始：{item_count} 个文件，打印机：{printer_name}"),
-    );
+    let start_log = if is_queue_mode {
+        format!(
+            "打印批次开始：队列打印 {queue_sets} 套，{item_count} 个文件（共 {total_units} 个打印单元），打印机：{printer_name}"
+        )
+    } else {
+        format!("打印批次开始：批量打印，{item_count} 个文件，打印机：{printer_name}")
+    };
+    crate::logging::info("print", &start_log);
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         // 同一批次内对相同目标打印机只查询一次驱动能力，避免在多文件连打时重复触发 Win32 RPC。
@@ -340,8 +359,8 @@ pub async fn run_print_batch_core(
             Arc::new(Mutex::new(HashMap::new()));
         // Markdown 需要应用上下文来创建隐藏排版窗口，因此执行器持有一份句柄副本。
         let render_handle = app.clone();
-        let batch_result = drive_batch(
-            request.items,
+        let batch_result = drive_plan(
+            plan,
             control,
             DEFAULT_ITEM_TIMEOUT,
             move |item| execute_print_item(&render_handle, item, &printer_cache),
@@ -350,13 +369,18 @@ pub async fn run_print_batch_core(
             },
         );
         // 单文件失败在 execute_print_item 内记录，这里记录批次汇总。
-        crate::logging::info(
-            "print",
-            &format!(
+        let end_log = if is_queue_mode {
+            format!(
+                "打印批次结束：成功 {}，失败 {}，跳过 {}（队列打印 {queue_sets} 套，共 {total_units} 个打印单元，{item_count} 个文件）",
+                batch_result.succeeded, batch_result.failed, batch_result.skipped
+            )
+        } else {
+            format!(
                 "打印批次结束：成功 {}，失败 {}，跳过 {}（共 {item_count} 个文件）",
                 batch_result.succeeded, batch_result.failed, batch_result.skipped
-            ),
-        );
+            )
+        };
+        crate::logging::info("print", &end_log);
         batch_result
     })
     .await
@@ -478,17 +502,23 @@ fn progress_event(event: BatchEvent) -> PrintBatchProgressEvent {
         completed: None,
         total: None,
         timeout_secs: None,
+        set_index: None,
+        set_total: None,
     };
     match event {
         BatchEvent::Started {
             queue_item_id,
             completed,
             total,
+            set_index,
+            set_total,
         } => PrintBatchProgressEvent {
             kind: "started".to_string(),
             queue_item_id: Some(queue_item_id),
             completed: Some(completed),
             total: Some(total),
+            set_index,
+            set_total,
             ..empty
         },
         BatchEvent::Finished {
@@ -497,6 +527,8 @@ fn progress_event(event: BatchEvent) -> PrintBatchProgressEvent {
             message,
             completed,
             total,
+            set_index,
+            set_total,
         } => PrintBatchProgressEvent {
             kind: "finished".to_string(),
             queue_item_id: Some(queue_item_id),
@@ -504,15 +536,21 @@ fn progress_event(event: BatchEvent) -> PrintBatchProgressEvent {
             message,
             completed: Some(completed),
             total: Some(total),
+            set_index,
+            set_total,
             ..empty
         },
         BatchEvent::TimedOut {
             queue_item_id,
             timeout_secs,
+            set_index,
+            set_total,
         } => PrintBatchProgressEvent {
             kind: "timed_out".to_string(),
             queue_item_id: Some(queue_item_id),
             timeout_secs: Some(timeout_secs),
+            set_index,
+            set_total,
             ..empty
         },
         BatchEvent::Paused => PrintBatchProgressEvent {

@@ -11,7 +11,14 @@ import {
 } from 'lucide-react';
 import { useMemo, type ReactNode } from 'react';
 import { Popconfirm, Tooltip } from 'antd';
-import type { QueueItem } from '../../domain/queueTypes';
+import {
+  QUEUE_SETS_MAX,
+  QUEUE_SETS_MIN,
+  type PrintMode,
+  type PrintProgress,
+  type QueueItem,
+} from '../../domain/queueTypes';
+import { clampQueueSets } from '../../domain/printBatch';
 import { SORT_FIELD_LABELS, type QueueSortField, type QueueSortRule } from '../../domain/queueSort';
 import { resolveQueueTimeField, shouldShowQueueTimeColumn } from '../../domain/queueTimeColumn';
 import type { BatchPageRangeRequest } from '../../domain/pageRange';
@@ -32,14 +39,60 @@ import { useBatchSettings } from './useBatchSettings';
 import { useQueueDrag } from './useQueueDrag';
 import { useQueueSelection } from './useQueueSelection';
 
+/** 队列模式顶部进度文案：缺失套次/文件序号字段时安全退化，不展示 undefined。 */
+function formatQueueSetProgress(progress: PrintProgress | null): string {
+  if (!progress) return '';
+  const parts: string[] = [];
+  if (
+    typeof progress.setIndex === 'number' &&
+    progress.setIndex > 0 &&
+    typeof progress.setTotal === 'number' &&
+    progress.setTotal > 0
+  ) {
+    parts.push(`第 ${progress.setIndex}/${progress.setTotal} 套`);
+  }
+  if (
+    typeof progress.itemIndex === 'number' &&
+    progress.itemIndex > 0 &&
+    typeof progress.itemTotal === 'number' &&
+    progress.itemTotal > 0
+  ) {
+    parts.push(`第 ${progress.itemIndex}/${progress.itemTotal} 个文件`);
+  }
+  return parts.join(' · ');
+}
+
+const PRINT_MODE_OPTIONS: Array<{
+  value: PrintMode;
+  label: string;
+  title: string;
+}> = [
+  {
+    value: 'batch',
+    label: '批量打印',
+    title: '批量打印：按队列顺序逐个文件打印完各自份数，再打印下一个文件',
+  },
+  {
+    value: 'queue',
+    label: '队列打印',
+    title: '队列打印：按队列顺序整套循环，每套内单文件仍按各自份数连续打印',
+  },
+];
+
 export interface PrintQueueProps {
   items: QueueItem[];
   globalSettings: PrintSettings;
   isPrinting: boolean;
   /** 批次暂停中：按钮切换为「继续」，仍可停止。 */
   isPaused: boolean;
-  /** 批次实时进度（已完成份数 / 本批总份数）。 */
-  batchProgress?: { completed: number; total: number } | null;
+  /** 批次实时进度（已完成份数 / 本批总份数；队列模式附带套次与文件序号）。 */
+  batchProgress?: PrintProgress | null;
+  /** 打印模式：批量（默认）或队列整套循环。 */
+  printMode?: PrintMode;
+  /** 队列打印模式下的整套循环次数（1–999，仅内存）。 */
+  queueSets?: number;
+  onPrintModeChange?: (mode: PrintMode) => void;
+  onQueueSetsChange?: (sets: number) => void;
   /** 批量页码探测转换进度文案（多份 Office 转换时展示）。 */
   batchRangeProgressText?: string | null;
   colorEnabled?: boolean;
@@ -76,6 +129,10 @@ export function PrintQueue({
   isPrinting,
   isPaused,
   batchProgress = null,
+  printMode = 'batch',
+  queueSets = 1,
+  onPrintModeChange,
+  onQueueSetsChange,
   batchRangeProgressText = null,
   colorEnabled = true,
   duplexEnabled = true,
@@ -137,6 +194,26 @@ export function PrintQueue({
     batchProgress && batchProgress.total > 0
       ? ` (${batchProgress.completed}/${batchProgress.total})`
       : '';
+
+  // ---- 打印模式与队列套数 ----
+  const isQueueMode = printMode === 'queue';
+  const safeQueueSets = clampQueueSets(queueSets);
+  const modeSwitchLockedReason = isPrinting ? '打印进行中，结束后可切换模式' : undefined;
+  const setsStepperLockedReason = isPrinting ? '打印进行中，结束后可调整队列套数' : undefined;
+  const queueSetProgressText =
+    isQueueMode && isPrinting ? formatQueueSetProgress(batchProgress) : '';
+  const addDisabled = isPrinting || safeQueueSets >= QUEUE_SETS_MAX;
+  const minusDisabled = isPrinting || safeQueueSets <= QUEUE_SETS_MIN;
+  const addTitle =
+    setsStepperLockedReason ??
+    (safeQueueSets >= QUEUE_SETS_MAX
+      ? `已达最大套数 ${QUEUE_SETS_MAX}`
+      : `增加队列套数（最多 ${QUEUE_SETS_MAX} 套）`);
+  const minusTitle =
+    setsStepperLockedReason ??
+    (safeQueueSets <= QUEUE_SETS_MIN
+      ? `已达最小套数 ${QUEUE_SETS_MIN}`
+      : `减少队列套数（最少 ${QUEUE_SETS_MIN} 套）`);
 
   return (
     <div className="main-workspace-inner">
@@ -309,6 +386,110 @@ export function PrintQueue({
         <PaperEcoBanner metrics={metrics} />
 
         <div className="toolbar-right">
+          {queueSetProgressText && (
+            <span
+              className="queue-set-progress"
+              role="status"
+              aria-live="polite"
+              title="队列打印按套循环执行：每套依次打印全部文件"
+            >
+              {queueSetProgressText}
+            </span>
+          )}
+
+          <div className="queue-mode-controls">
+            <span className="queue-mode-seg-wrap" title={modeSwitchLockedReason}>
+              <div
+                className="setting-segmented queue-mode-segmented"
+                role="group"
+                aria-label="打印模式"
+                aria-disabled={isPrinting}
+              >
+                {PRINT_MODE_OPTIONS.map((option) => {
+                  const active = printMode === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`seg-btn ${active ? 'active' : ''}`}
+                      aria-pressed={active}
+                      disabled={isPrinting}
+                      title={modeSwitchLockedReason ?? option.title}
+                      onClick={() => {
+                        if (isPrinting || active) return;
+                        onPrintModeChange?.(option.value);
+                      }}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </span>
+
+            {isQueueMode && (
+              <div className="queue-sets-group" title={setsStepperLockedReason}>
+                <span
+                  className="queue-sets-label"
+                  title="队列整套循环的次数（1–999），仅保存在本次会话内存中，不落盘"
+                >
+                  队列套数
+                </span>
+                <div
+                  className={`stepper-input queue-sets-stepper ${
+                    isPrinting ? 'is-locked' : ''
+                  }`}
+                  aria-disabled={isPrinting}
+                  title={
+                    setsStepperLockedReason ??
+                    '队列打印整套循环次数：总出纸 = 队列套数 × 单文件份数；仅保存在本次会话内存中'
+                  }
+                >
+                  <button
+                    type="button"
+                    className="stepper-btn"
+                    aria-label="减少队列套数"
+                    disabled={minusDisabled}
+                    title={minusTitle}
+                    onClick={() => {
+                      if (minusDisabled) return;
+                      onQueueSetsChange?.(clampQueueSets(safeQueueSets - 1));
+                    }}
+                  >
+                    -
+                  </button>
+                  <div
+                    className="stepper-val"
+                    role="status"
+                    aria-live="polite"
+                    aria-label={`当前队列套数 ${safeQueueSets} 套`}
+                  >
+                    {safeQueueSets} 套
+                  </div>
+                  <button
+                    type="button"
+                    className="stepper-btn"
+                    aria-label="增加队列套数"
+                    disabled={addDisabled}
+                    title={addTitle}
+                    onClick={() => {
+                      if (addDisabled) return;
+                      onQueueSetsChange?.(clampQueueSets(safeQueueSets + 1));
+                    }}
+                  >
+                    +
+                  </button>
+                </div>
+                <span
+                  className="queue-mode-hint"
+                  title="按队列顺序整套循环：每套依次打印全部文件，每套内单文件仍按各自份数连续打印；总出纸 = 队列套数 × 单文件份数"
+                >
+                  按队列顺序整套循环
+                </span>
+              </div>
+            )}
+          </div>
+
           <Popconfirm
             title={`确定清空当前队列中的 ${items.length} 个文件吗？`}
             description="清空后所有单文件独立设置也将一并移除。"
@@ -403,6 +584,8 @@ export function PrintQueue({
         onUpdateOverride={onUpdateOverride}
         onPickFiles={onPickFiles}
         summarySlot={summarySlot}
+        printMode={printMode}
+        batchProgress={batchProgress}
       />
     </div>
   );

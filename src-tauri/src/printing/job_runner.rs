@@ -61,6 +61,7 @@ pub(crate) fn print_single_item_with_printer(
             file_name: item.file_name,
             status: "succeeded".to_string(),
             message: None,
+            set_index: None,
         },
         Err(error) => failed_item(item, &error),
     }
@@ -378,6 +379,7 @@ fn failed_item(item: PrintQueueItemPayload, message: &str) -> PrintBatchResultIt
         file_name: item.file_name,
         status: "failed".to_string(),
         message: Some(message.to_string()),
+        set_index: None,
     }
 }
 

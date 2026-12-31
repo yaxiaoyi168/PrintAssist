@@ -33,7 +33,54 @@ function resolveTone(summary: PrintJobSummary): SummaryTone {
   return 'neutral';
 }
 
+/** 队列模式结果条：从 summary.queueSets 与结果集推断「套数 × 文件数」描述。 */
+function describeQueueShape(summary: PrintJobSummary): string {
+  const explicitSets =
+    typeof summary.queueSets === 'number' && summary.queueSets > 0 ? summary.queueSets : null;
+  let maxSetIndex = 0;
+  for (const result of summary.results) {
+    if (typeof result.setIndex === 'number' && result.setIndex > maxSetIndex) {
+      maxSetIndex = result.setIndex;
+    }
+  }
+  const sets = explicitSets ?? (maxSetIndex > 0 ? maxSetIndex : 1);
+  const fileIds = new Set(summary.results.map((result) => result.queueItemId));
+  return fileIds.size > 0 ? `${sets} 套 × ${fileIds.size} 文件` : `${sets} 套`;
+}
+
+function buildQueueSummaryCopy(summary: PrintJobSummary): { title: string; metrics: string } {
+  const { succeeded, failed, skipped } = summary;
+  const shape = describeQueueShape(summary);
+  if (failed > 0) {
+    const parts = [shape, `成功 ${succeeded} 份`, `失败 ${failed} 份`];
+    if (skipped > 0) {
+      parts.push(`跳过 ${skipped} 份`);
+    }
+    return { title: '队列打印结束', metrics: parts.join('，') };
+  }
+  if (succeeded > 0) {
+    if (skipped > 0) {
+      // 有跳过（用户取消或部分未提交）时不用「完成」，避免让人误以为整批都打完了。
+      return {
+        title: '队列打印部分完成',
+        metrics: `${shape}，成功 ${succeeded} 份，跳过 ${skipped} 份`,
+      };
+    }
+    return {
+      title: '队列打印完成',
+      metrics: `${shape}，共 ${succeeded} 份全部成功`,
+    };
+  }
+  return {
+    title: '队列打印已停止',
+    metrics: skipped > 0 ? `${shape}，跳过 ${skipped} 份` : '未提交任何文件',
+  };
+}
+
 function buildSummaryCopy(summary: PrintJobSummary): { title: string; metrics: string } {
+  if (summary.printMode === 'queue') {
+    return buildQueueSummaryCopy(summary);
+  }
   const { succeeded, failed, skipped } = summary;
   if (failed > 0) {
     const parts = [`成功 ${succeeded} 份`, `失败 ${failed} 份`];
@@ -167,16 +214,26 @@ export function PrintSummary({
 
       {detailsOpen && failedItems.length > 0 && (
         <div className="summary-failure-list" role="region" aria-label="失败文件明细">
-          {failedItems.map((item) => (
-            <div key={item.queueItemId} className="summary-failure-row">
-              <span className="summary-failure-name" title={item.fileName}>
-                {item.fileName}
-              </span>
-              <span className="summary-failure-reason" title={item.message ?? '未知错误'}>
-                {item.message ?? '未知错误'}
-              </span>
-            </div>
-          ))}
+          {failedItems.map((item, index) => {
+            // 队列模式下同一文件可能在多套失败：文案带套次，key 也需区分套次。
+            const hasSetIndex = typeof item.setIndex === 'number';
+            const failureLabel = hasSetIndex
+              ? `${item.fileName}（第 ${item.setIndex} 套）`
+              : item.fileName;
+            return (
+              <div
+                key={`${item.queueItemId}::${hasSetIndex ? item.setIndex : '-'}::${index}`}
+                className="summary-failure-row"
+              >
+                <span className="summary-failure-name" title={failureLabel}>
+                  {failureLabel}
+                </span>
+                <span className="summary-failure-reason" title={item.message ?? '未知错误'}>
+                  {item.message ?? '未知错误'}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

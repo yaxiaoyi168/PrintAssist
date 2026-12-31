@@ -1,13 +1,17 @@
 import type {
   PrintJobResultItem,
   PrintJobSummary,
+  PrintMode,
   QueueItem,
   QueueState,
   SupportedDocumentKind,
 } from '../../domain/queueTypes';
 import { createEmptyQueueState } from '../../domain/queueTypes';
+import { clampQueueSets, createPrintSummary, normalizeQueueSetIndex } from '../../domain/printBatch';
 import { sortQueueItems, type QueueSortRule } from '../../domain/queueSort';
 import type { FileSettingsOverride } from '../../domain/printSettings';
+
+export { createPrintSummary } from '../../domain/printBatch';
 
 export interface QueueItemTimeStamp {
   modifiedAt: number | null;
@@ -38,6 +42,8 @@ export type QueueAction =
   | { type: 'resume_print' }
   | { type: 'retry_failed'; ids: string[] }
   | { type: 'dismiss_summary' }
+  | { type: 'set_print_mode'; mode: PrintMode }
+  | { type: 'set_queue_sets'; sets: number }
 
 
 
@@ -152,7 +158,29 @@ export function queueReducer(state: QueueState, action: QueueAction): QueueState
     case 'clear_queue': {
       // 保留排序偏好：用户选过「拖入顺序」，清空队列后不该退回默认。
       // 队列为空即没有人工顺序，manualOrder 回到 false 让新文件按规则归位。
-      return { ...createEmptyQueueState(), sortRule: state.sortRule };
+      // 打印模式与队列套数同样保留：清空队列只清文件，不改用户的模式偏好。
+      return {
+        ...createEmptyQueueState(),
+        sortRule: state.sortRule,
+        printMode: state.printMode,
+        queueSets: state.queueSets,
+      };
+    }
+
+    case 'set_print_mode': {
+      // 打印中禁止切换模式。
+      if (state.isPrinting) return state;
+      if (state.printMode === action.mode) return state;
+      return { ...state, printMode: action.mode };
+    }
+
+    case 'set_queue_sets': {
+      // 打印中禁止修改套数；非有限数视为非法输入，保持原 state。
+      if (state.isPrinting) return state;
+      if (typeof action.sets !== 'number' || !Number.isFinite(action.sets)) return state;
+      const nextSets = clampQueueSets(action.sets);
+      if (nextSets === state.queueSets) return state;
+      return { ...state, queueSets: nextSets };
     }
 
     case 'update_override':
@@ -285,6 +313,58 @@ export function queueReducer(state: QueueState, action: QueueAction): QueueState
     }
 
     case 'finish_print': {
+      if (action.summary.printMode === 'queue') {
+        // 队列模式：results 是逐「文件 × 套次」单元，lastSummary 原样保留所有单元；
+        // 行状态按 queueItemId 聚合：任一失败 → failed；全跳过 → skipped；否则 succeeded。
+        const unitsByItem = new Map<string, PrintJobResultItem[]>();
+        for (const unit of action.summary.results) {
+          const list = unitsByItem.get(unit.queueItemId);
+          if (list) {
+            list.push(unit);
+          } else {
+            unitsByItem.set(unit.queueItemId, [unit]);
+          }
+        }
+        return {
+          ...state,
+          isPrinting: false,
+          isPaused: false,
+          lastSummary: action.summary,
+          items: state.items.map((item) => {
+            const units = unitsByItem.get(item.id);
+            if (!units || units.length === 0) {
+              return item;
+            }
+            const failedUnits = units
+              .filter((unit) => unit.status === 'failed')
+              .map((unit, order) => ({
+                rawSetIndex: unit.setIndex,
+                setIndex: normalizeQueueSetIndex(unit.setIndex),
+                message: unit.message,
+                order,
+              }))
+              .sort((a, b) => a.setIndex - b.setIndex || a.order - b.order);
+            if (failedUnits.length > 0) {
+              const errorMessage = failedUnits
+                .map((unit) => {
+                  const msg = unit.message?.trim();
+                  const readable = msg ? msg : '未知错误';
+                  // 仅在单元本身带数字 setIndex 时加套次前缀；缺失时保持原文案。
+                  return typeof unit.rawSetIndex === 'number' && Number.isFinite(unit.rawSetIndex)
+                    ? `第 ${unit.setIndex} 套：${readable}`
+                    : readable;
+                })
+                .join('；');
+              return { ...item, status: 'failed' as const, errorMessage };
+            }
+            if (units.every((unit) => unit.status === 'skipped')) {
+              return { ...item, status: 'skipped' as const, errorMessage: undefined };
+            }
+            return { ...item, status: 'succeeded' as const, errorMessage: undefined };
+          }),
+        };
+      }
+
       const resultById = new Map(
         action.summary.results.map((resultItem) => [resultItem.queueItemId, resultItem]),
       );
@@ -366,11 +446,3 @@ export function queueReducer(state: QueueState, action: QueueAction): QueueState
   }
 }
 
-export function createPrintSummary(results: PrintJobResultItem[]): PrintJobSummary {
-  return {
-    succeeded: results.filter((resultItem) => resultItem.status === 'succeeded').length,
-    failed: results.filter((resultItem) => resultItem.status === 'failed').length,
-    skipped: results.filter((resultItem) => resultItem.status === 'skipped').length,
-    results,
-  };
-}

@@ -119,6 +119,9 @@ function PrintAssistWorkbench() {
           <p>
             • <strong>装订顺序</strong>：默认按文件名自然排序自动归位；按住行首手柄拖拽可手动定序，手动调整后可点「恢复自动归位」回到规则顺序。
           </p>
+          <p>
+            • <strong>队列打印模式</strong>：工具条右侧可切换「批量打印 / 队列打印」。队列打印按整套循环执行（如 正文、附件 彼此交替），每套内单文件仍按各自份数连续打印，总出纸 = 队列套数 × 单文件份数；套数范围 1–999，仅保存在本次会话内存中，打印期间不可切换；单文件失败不中断，结束后可仅重试失败项（按失败套次重打）。
+          </p>
         </div>
       ),
       okText: '知道了',
@@ -192,6 +195,10 @@ function PrintAssistWorkbench() {
               isPrinting={queueState.isPrinting}
               isPaused={queueState.isPaused}
               batchProgress={printExec.batchProgress}
+              printMode={queueState.printMode}
+              queueSets={queueState.queueSets}
+              onPrintModeChange={(mode) => dispatch({ type: 'set_print_mode', mode })}
+              onQueueSetsChange={(sets) => dispatch({ type: 'set_queue_sets', sets })}
               batchRangeProgressText={batchRange.batchRangeProgressText}
               colorEnabled={printerState.availability.colorEnabled}
               duplexEnabled={printerState.availability.duplexEnabled}
